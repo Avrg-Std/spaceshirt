@@ -1,5 +1,8 @@
 import "server-only";
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+
 import {
   DEFAULT_PRODUCT_TYPES,
   normalizeCategory,
@@ -117,7 +120,23 @@ export type OrderStatus =
   | "Awaiting Payment"
   | "Confirmed"
   | "Shipped"
+  | "Delivered"
+  | "Completed"
   | "Cancelled";
+
+export type OrderChannel = "Online" | "Outlet POS";
+
+export type StockMovementReason =
+  | "Online sale"
+  | "Outlet sale"
+  | "Return"
+  | "Adjustment";
+
+export type StockMovementContext = {
+  reason: StockMovementReason;
+  orderReference?: string;
+  attendantId?: string;
+};
 
 export type OrderLineItem = {
   productId?: string;
@@ -132,6 +151,7 @@ type SizeInventoryRow = {
   productId: string;
   size: string;
   quantity: number;
+  barcode: string;
 };
 
 function requiredEnv(name: string): string {
@@ -429,7 +449,12 @@ async function mutateAirtable(
   return (await response.json()) as AirtableListResponse;
 }
 
-export type PaymentMethodLabel = "Cash on Delivery" | "OMT" | "Whish";
+export type PaymentMethodLabel =
+  | "Cash on Delivery"
+  | "OMT"
+  | "Whish"
+  | "Cash"
+  | "Card";
 
 export type CreateCustomerOrderInput = {
   email: string;
@@ -441,6 +466,18 @@ export type CreateCustomerOrderInput = {
   total: number;
   status?: string;
   whishExternalId?: string;
+  channel?: OrderChannel;
+  attendantId?: string;
+  outlet?: string;
+  posSaleKey?: string;
+  orderId?: string;
+  customerName?: string;
+  notes?: string;
+  discount?: number;
+  promoCode?: string;
+  exchangeOf?: string;
+  exchangedItems?: OrderLineItem[];
+  cashReceived?: number;
   items: Array<{
     id: string;
     title: string;
@@ -466,6 +503,17 @@ export type CustomerOrder = {
   itemsText: string;
   orderDate: string | null;
   productIds: string[];
+  channel: OrderChannel;
+  attendantId: string | null;
+  outlet: string;
+  posSaleKey: string;
+  customerName: string;
+  notes: string;
+  discount: number;
+  promoCode: string;
+  exchangeOf: string;
+  exchangedItems: OrderLineItem[];
+  cashReceived: number | null;
 };
 
 export type CustomerSummary = {
@@ -553,10 +601,26 @@ function mapRecordToCustomerOrder(record: AirtableRecord): CustomerOrder {
     items: parseOrderItems(itemsText),
     orderDate: firstString(record.fields["Order Date"]),
     productIds,
+    channel:
+      firstString(record.fields.Channel) === "Outlet POS" ? "Outlet POS" : "Online",
+    attendantId: Array.isArray(record.fields.Attendant)
+      ? (record.fields.Attendant as unknown[]).find(
+          (item): item is string => typeof item === "string" && isAirtableRecordId(item)
+        ) ?? null
+      : null,
+    outlet: firstString(record.fields.Outlet) ?? "",
+    posSaleKey: firstString(record.fields["POS Sale Key"]) ?? "",
+    customerName: firstString(record.fields["Customer Name"]) ?? "",
+    notes: firstString(record.fields.Notes) ?? "",
+    discount: toNumber(record.fields.Discount) ?? 0,
+    promoCode: firstString(record.fields["Promo Code"]) ?? "",
+    exchangeOf: firstString(record.fields["Exchange Of"]) ?? "",
+    exchangedItems: parseOrderItems(firstString(record.fields["Exchanged Items"]) ?? ""),
+    cashReceived: toNumber(record.fields["Cash Received"]),
   };
 }
 
-function generateOrderId(): string {
+export function generateOrderId(): string {
   const now = new Date();
   const datePart = [
     String(now.getFullYear()).slice(-2),
@@ -585,7 +649,7 @@ function formatOrderItems(
 export async function createCustomerOrder(
   input: CreateCustomerOrderInput
 ): Promise<CustomerOrder> {
-  const orderId = generateOrderId();
+  const orderId = input.orderId ?? generateOrderId();
   const status = input.status ?? "Pending";
 
   const productRecordIds = Array.from(
@@ -604,7 +668,27 @@ export async function createCustomerOrder(
     Total: input.total,
     Items: formatOrderItems(input.items),
     "Order Date": new Date().toISOString(),
+    Channel: input.channel ?? "Online",
   };
+
+  if (input.attendantId && isAirtableRecordId(input.attendantId)) {
+    fields.Attendant = [input.attendantId];
+  }
+  if (input.outlet) {
+    fields.Outlet = input.outlet;
+  }
+  if (input.posSaleKey) {
+    fields["POS Sale Key"] = input.posSaleKey;
+  }
+  if (input.customerName) fields["Customer Name"] = input.customerName;
+  if (input.notes) fields.Notes = input.notes;
+  if (input.discount) fields.Discount = input.discount;
+  if (input.promoCode) fields["Promo Code"] = input.promoCode;
+  if (input.exchangeOf) fields["Exchange Of"] = input.exchangeOf;
+  if (input.exchangedItems && input.exchangedItems.length > 0) {
+    fields["Exchanged Items"] = formatOrderLineItems(input.exchangedItems);
+  }
+  if (typeof input.cashReceived === "number") fields["Cash Received"] = input.cashReceived;
 
   if (input.whishExternalId) {
     fields["Whish External ID"] = input.whishExternalId;
@@ -646,7 +730,32 @@ export async function createCustomerOrder(
     })),
     orderDate: new Date().toISOString(),
     productIds: productRecordIds,
+    channel: input.channel ?? "Online",
+    attendantId: input.attendantId ?? null,
+    outlet: input.outlet ?? "",
+    posSaleKey: input.posSaleKey ?? "",
+    customerName: input.customerName ?? "",
+    notes: input.notes ?? "",
+    discount: input.discount ?? 0,
+    promoCode: input.promoCode ?? "",
+    exchangeOf: input.exchangeOf ?? "",
+    exchangedItems: input.exchangedItems ?? [],
+    cashReceived: typeof input.cashReceived === "number" ? input.cashReceived : null,
   };
+}
+
+export function formatOrderLineItems(items: OrderLineItem[]): string {
+  return items
+    .filter((item) => item.quantity > 0)
+    .map((item) => {
+      const body = `${item.title} | Size: ${normalizeSizeLabel(item.size)} | Qty: ${item.quantity} | $${item.price.toFixed(2)}`;
+      return item.productId && isAirtableRecordId(item.productId) ? `${item.productId} | ${body}` : body;
+    })
+    .join("\n");
+}
+
+export function parseOrderLineItems(itemsText: string): OrderLineItem[] {
+  return parseOrderItems(itemsText);
 }
 
 export async function getCustomerOrderByWhishExternalId(
@@ -685,7 +794,11 @@ export async function updateCustomerOrderStatusByWhishExternalId(
     previousStatus !== "Cancelled" &&
     existing.items.length > 0
   ) {
-    await restoreStockForOrderItems(existing.items, existing.productIds);
+    await restoreStockForOrderItems(existing.items, existing.productIds, {
+      reason: "Return",
+      orderReference: existing.orderId,
+      attendantId: existing.attendantId ?? undefined,
+    });
   }
 
   const record = data.records[0];
@@ -871,6 +984,7 @@ async function listAllSizeInventoryRows(): Promise<SizeInventoryRow[]> {
         productId,
         size: normalizeSizeLabel(sizeRaw),
         quantity: toNumber(record.fields["Quantity in Stock"]) ?? 0,
+        barcode: firstString(record.fields.Barcode) ?? "",
       });
     }
 
@@ -959,6 +1073,13 @@ export async function upsertSizeInventory(
   productId: string,
   sizeStockInput: SizeStockMap
 ): Promise<SizeStockMap> {
+  return withSharedStockLock(() => upsertSizeInventoryUnlocked(productId, sizeStockInput));
+}
+
+async function upsertSizeInventoryUnlocked(
+  productId: string,
+  sizeStockInput: SizeStockMap
+): Promise<SizeStockMap> {
   const sizeStock = sanitizeSizeStock(sizeStockInput);
   const existingRows = await listSizeInventoryRowsForProduct(productId);
   const bySize = new Map(existingRows.map((row) => [row.size, row]));
@@ -972,7 +1093,14 @@ export async function upsertSizeInventory(
     const existing = bySize.get(size);
 
     if (qty <= 0) {
-      if (existing) deletes.push(existing.id);
+      if (existing && existing.barcode) {
+        updates.push({
+          id: existing.id,
+          fields: { "Quantity in Stock": 0 },
+        });
+      } else if (existing) {
+        deletes.push(existing.id);
+      }
       continue;
     }
 
@@ -1023,10 +1151,155 @@ export async function upsertSizeInventory(
   return sizeStock;
 }
 
+const stockLockContext = new AsyncLocalStorage<{ held: boolean }>();
+let stockLockQueue: Promise<unknown> = Promise.resolve();
+
+const STOCK_LOCK_LEASE_MS = 60_000;
+const STOCK_LOCK_WAIT_MS = 90_000;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseStockLease(value: unknown): { token: string; expiresAt: number } | null {
+  const raw = firstString(value);
+  if (!raw) return null;
+  const [token, expires] = raw.split("|");
+  const expiresAt = Number(expires);
+  if (!token || !Number.isFinite(expiresAt)) return null;
+  return { token, expiresAt };
+}
+
+async function acquireAirtableStockLease(): Promise<() => Promise<void>> {
+  const token = randomUUID();
+  const deadline = Date.now() + STOCK_LOCK_WAIT_MS;
+  const settingsPath = getSettingsTablePath();
+
+  while (Date.now() < deadline) {
+    const query = new URLSearchParams();
+    query.set("pageSize", "1");
+    const current = await fetchAirtable(`${settingsPath}?${query.toString()}`);
+    let settings = current.records[0];
+    if (!settings) {
+      const created = await mutateAirtable(settingsPath, "POST", {
+        records: [{ fields: { Name: "Store" } }],
+        typecast: true,
+      });
+      settings = created.records[0];
+    }
+    if (!settings) throw new Error("Unable to open the shared stock lock");
+
+    const lease = parseStockLease(settings.fields["Stock Lock"]);
+    if (lease && lease.expiresAt > Date.now()) {
+      await sleep(250 + Math.floor(Math.random() * 250));
+      continue;
+    }
+
+    await mutateAirtable(settingsPath, "PATCH", {
+      records: [
+        {
+          id: settings.id,
+          fields: { "Stock Lock": `${token}|${Date.now() + STOCK_LOCK_LEASE_MS}` },
+        },
+      ],
+      typecast: true,
+    });
+
+    await sleep(150);
+    const confirmed = await fetchAirtableRecord(`${settingsPath}/${settings.id}`);
+    const held = parseStockLease(confirmed?.fields["Stock Lock"]);
+    if (held?.token === token) {
+      const settingsId = settings.id;
+      return async () => {
+        const latest = await fetchAirtableRecord(`${settingsPath}/${settingsId}`);
+        if (parseStockLease(latest?.fields["Stock Lock"])?.token === token) {
+          await mutateAirtable(settingsPath, "PATCH", {
+            records: [{ id: settingsId, fields: { "Stock Lock": "" } }],
+            typecast: true,
+          });
+        }
+      };
+    }
+  }
+
+  throw new Error("Shared stock is busy. Please try again.");
+}
+
+/**
+ * Serializes shared-stock writes across online checkout and outlet POS sales.
+ * Re-entrant within the same async call chain.
+ */
+export async function withSharedStockLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (stockLockContext.getStore()?.held) return fn();
+
+  const run = async () => {
+    const release = await acquireAirtableStockLease();
+    try {
+      return await stockLockContext.run({ held: true }, fn);
+    } finally {
+      await release().catch(() => undefined);
+    }
+  };
+
+  const result = stockLockQueue.then(run, run);
+  stockLockQueue = result.catch(() => undefined);
+  return result;
+}
+
+async function recordStockMovements(
+  movements: Array<{
+    productId: string;
+    size: string;
+    change: number;
+    context: StockMovementContext;
+  }>
+): Promise<void> {
+  if (movements.length === 0) return;
+  const baseId = requiredEnv("AIRTABLE_BASE_ID");
+  const tableName =
+    process.env.AIRTABLE_STOCK_MOVEMENTS_TABLE_NAME?.trim() || "Stock Movements";
+  const path = `${baseId}/${encodeURIComponent(tableName)}`;
+  const now = new Date().toISOString();
+
+  for (let i = 0; i < movements.length; i += 10) {
+    const chunk = movements.slice(i, i + 10);
+    await mutateAirtable(path, "POST", {
+      records: chunk.map((movement) => {
+        const fields: Record<string, unknown> = {
+          Movement: `${movement.context.reason} ${movement.change > 0 ? "+" : ""}${movement.change} ${movement.size}`,
+          Product: [movement.productId],
+          Size: movement.size,
+          Change: movement.change,
+          Reason: movement.context.reason,
+          Time: now,
+        };
+        if (movement.context.orderReference) {
+          fields["Order Reference"] = movement.context.orderReference;
+        }
+        if (movement.context.attendantId && isAirtableRecordId(movement.context.attendantId)) {
+          fields.Attendant = [movement.context.attendantId];
+        }
+        return { fields };
+      }),
+      typecast: true,
+    });
+  }
+}
+
 export async function decrementSizeStock(
   productId: string,
   size: string,
-  qty: number
+  qty: number,
+  context: StockMovementContext = { reason: "Adjustment" }
+): Promise<SizeStockMap> {
+  return withSharedStockLock(() => decrementSizeStockUnlocked(productId, size, qty, context));
+}
+
+async function decrementSizeStockUnlocked(
+  productId: string,
+  size: string,
+  qty: number,
+  context: StockMovementContext
 ): Promise<SizeStockMap> {
   if (qty < 1) throw new Error("Quantity must be at least 1");
   const normalized = normalizeSizeLabel(size) as ProductSize;
@@ -1047,13 +1320,27 @@ export async function decrementSizeStock(
     [normalized]: available - qty,
   };
 
-  return upsertSizeInventory(productId, next);
+  const updated = await upsertSizeInventory(productId, next);
+  await recordStockMovements([
+    { productId, size: normalized, change: -qty, context },
+  ]).catch(() => undefined);
+  return updated;
 }
 
 export async function restoreSizeStock(
   productId: string,
   size: string,
-  qty: number
+  qty: number,
+  context: StockMovementContext = { reason: "Adjustment" }
+): Promise<SizeStockMap> {
+  return withSharedStockLock(() => restoreSizeStockUnlocked(productId, size, qty, context));
+}
+
+async function restoreSizeStockUnlocked(
+  productId: string,
+  size: string,
+  qty: number,
+  context: StockMovementContext
 ): Promise<SizeStockMap> {
   if (qty < 1) return getSizeInventoryForProduct(productId);
   const normalized = normalizeSizeLabel(size) as ProductSize;
@@ -1067,37 +1354,58 @@ export async function restoreSizeStock(
     [normalized]: (current[normalized] ?? 0) + qty,
   };
 
-  return upsertSizeInventory(productId, next);
+  const updated = await upsertSizeInventory(productId, next);
+  await recordStockMovements([
+    { productId, size: normalized, change: qty, context },
+  ]).catch(() => undefined);
+  return updated;
 }
 
 export async function reserveStockForOrderItems(
-  items: Array<{ id: string; size: string; quantity: number; title: string }>
+  items: Array<{ id: string; size: string; quantity: number; title: string }>,
+  context: StockMovementContext = { reason: "Online sale" }
 ): Promise<void> {
-  const applied: Array<{ id: string; size: string; quantity: number }> = [];
+  return withSharedStockLock(async () => {
+    const applied: Array<{ id: string; size: string; quantity: number }> = [];
 
-  try {
-    for (const item of items) {
-      if (!isAirtableRecordId(item.id)) {
-        throw new Error(`Cannot reserve stock for "${item.title}" — invalid product id`);
+    try {
+      for (const item of items) {
+        if (!isAirtableRecordId(item.id)) {
+          throw new Error(`Cannot reserve stock for "${item.title}" — invalid product id`);
+        }
+        await decrementSizeStock(item.id, item.size, item.quantity, context);
+        applied.push({ id: item.id, size: item.size, quantity: item.quantity });
       }
-      await decrementSizeStock(item.id, item.size, item.quantity);
-      applied.push({ id: item.id, size: item.size, quantity: item.quantity });
-    }
-  } catch (error) {
-    for (const item of applied.reverse()) {
-      try {
-        await restoreSizeStock(item.id, item.size, item.quantity);
-      } catch {
-        // Best-effort rollback
+    } catch (error) {
+      for (const item of applied.reverse()) {
+        try {
+          await restoreSizeStock(item.id, item.size, item.quantity, {
+            ...context,
+            reason: "Adjustment",
+          });
+        } catch {
+          // Best-effort rollback
+        }
       }
+      throw error;
     }
-    throw error;
-  }
+  });
 }
 
 export async function restoreStockForOrderItems(
   items: OrderLineItem[],
-  productIdsFallback: string[] = []
+  productIdsFallback: string[] = [],
+  context: StockMovementContext = { reason: "Return" }
+): Promise<void> {
+  return withSharedStockLock(() =>
+    restoreStockForOrderItemsUnlocked(items, productIdsFallback, context)
+  );
+}
+
+async function restoreStockForOrderItemsUnlocked(
+  items: OrderLineItem[],
+  productIdsFallback: string[],
+  context: StockMovementContext
 ): Promise<void> {
   const validFallbackIds = productIdsFallback.filter(isAirtableRecordId);
 
@@ -1113,7 +1421,7 @@ export async function restoreStockForOrderItems(
     if (!productId || item.quantity < 1) continue;
 
     try {
-      await restoreSizeStock(productId, item.size, item.quantity);
+      await restoreSizeStock(productId, item.size, item.quantity, context);
     } catch {
       // Best-effort restore
     }
@@ -1169,6 +1477,68 @@ export async function getOrderById(recordId: string): Promise<CustomerOrder | nu
   return record ? mapRecordToCustomerOrder(record) : null;
 }
 
+export type AirtableRecordData = AirtableRecord;
+
+export async function listAirtableRecords(
+  tableName: string,
+  params: Record<string, string> = {}
+): Promise<AirtableRecord[]> {
+  const baseId = requiredEnv("AIRTABLE_BASE_ID");
+  const path = `${baseId}/${encodeURIComponent(tableName)}`;
+  const records: AirtableRecord[] = [];
+  let offset: string | undefined;
+  do {
+    const query = new URLSearchParams(params);
+    query.set("pageSize", "100");
+    if (offset) query.set("offset", offset);
+    const data = await fetchAirtable(`${path}?${query.toString()}`);
+    records.push(...data.records);
+    offset = data.offset;
+  } while (offset);
+  return records;
+}
+
+export async function createAirtableRecord(
+  tableName: string,
+  fields: Record<string, unknown>
+): Promise<AirtableRecord> {
+  const baseId = requiredEnv("AIRTABLE_BASE_ID");
+  const data = await mutateAirtable(`${baseId}/${encodeURIComponent(tableName)}`, "POST", {
+    records: [{ fields }],
+    typecast: true,
+  });
+  const record = data.records[0];
+  if (!record) throw new Error(`Airtable did not create a ${tableName} record`);
+  return record;
+}
+
+export async function updateAirtableRecord(
+  tableName: string,
+  id: string,
+  fields: Record<string, unknown>
+): Promise<AirtableRecord> {
+  const baseId = requiredEnv("AIRTABLE_BASE_ID");
+  const data = await mutateAirtable(`${baseId}/${encodeURIComponent(tableName)}`, "PATCH", {
+    records: [{ id, fields }],
+    typecast: true,
+  });
+  const record = data.records[0];
+  if (!record) throw new Error(`Airtable did not update a ${tableName} record`);
+  return record;
+}
+
+export async function getOrderByPosSaleKey(saleKey: string): Promise<CustomerOrder | null> {
+  const query = new URLSearchParams();
+  query.set("pageSize", "1");
+  query.set(
+    "filterByFormula",
+    `{POS Sale Key} = "${saleKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+  );
+  const data = await fetchAirtable(`${getOrdersTablePath()}?${query.toString()}`);
+  const record = data.records[0];
+  return record ? mapRecordToCustomerOrder(record) : null;
+}
+
 export async function getOrderByOrderId(orderId: string): Promise<CustomerOrder | null> {
   const query = new URLSearchParams();
   query.set("pageSize", "1");
@@ -1187,21 +1557,104 @@ export async function updateOrderStatus(
   if (!existing) return null;
 
   const previousStatus = existing.status;
+  const cancelling = status === "Cancelled" && previousStatus !== "Cancelled";
+  if (cancelling && !existing.exchangeOf && existing.exchangedItems.length > 0) {
+    throw new Error("This sale has an exchange. Void the exchange before voiding this sale.");
+  }
+
+  const context: StockMovementContext = {
+    reason: "Return",
+    orderReference: existing.orderId,
+    attendantId: existing.attendantId ?? undefined,
+  };
+  const returnedExchangeItems = existing.exchangeOf
+    ? existing.exchangedItems
+        .filter((item) => item.productId && isAirtableRecordId(item.productId))
+        .map((item) => ({
+          id: item.productId as string,
+          size: item.size,
+          quantity: item.quantity,
+          title: item.title,
+        }))
+    : [];
+
+  if (cancelling && returnedExchangeItems.length > 0) {
+    return withSharedStockLock(async () => {
+      await restoreStockForOrderItems(existing.items, existing.productIds, context);
+      try {
+        await reserveStockForOrderItems(returnedExchangeItems, { ...context, reason: "Outlet sale" });
+      } catch (error) {
+        await reserveStockForOrderItems(
+          existing.items
+            .filter((item) => item.productId && isAirtableRecordId(item.productId))
+            .map((item) => ({
+              id: item.productId as string,
+              size: item.size,
+              quantity: item.quantity,
+              title: item.title,
+            })),
+          { ...context, reason: "Outlet sale" }
+        ).catch(() => undefined);
+        throw error;
+      }
+      const original = await getOrderByOrderId(existing.exchangeOf);
+      if (original) {
+        const remaining = subtractOrderLines(original.exchangedItems, existing.exchangedItems);
+        await mutateAirtable(getOrdersTablePath(), "PATCH", {
+          records: [{ id: original.id, fields: { "Exchanged Items": formatOrderLineItems(remaining) } }],
+          typecast: true,
+        });
+      }
+      const data = await mutateAirtable(getOrdersTablePath(), "PATCH", {
+        records: [{ id: recordId, fields: { Status: status } }],
+        typecast: true,
+      });
+      const record = data.records[0];
+      return record ? mapRecordToCustomerOrder(record) : existing;
+    });
+  }
+
   const data = await mutateAirtable(getOrdersTablePath(), "PATCH", {
     records: [{ id: recordId, fields: { Status: status } }],
     typecast: true,
   });
 
-  if (
-    status === "Cancelled" &&
-    previousStatus !== "Cancelled" &&
-    existing.items.length > 0
-  ) {
-    await restoreStockForOrderItems(existing.items, existing.productIds);
+  if (cancelling && existing.items.length > 0) {
+    await restoreStockForOrderItems(existing.items, existing.productIds, context);
   }
 
   const record = data.records[0];
   return record ? mapRecordToCustomerOrder(record) : existing;
+}
+
+function orderLineKey(item: OrderLineItem): string {
+  return `${item.productId ?? item.title}|${normalizeSizeLabel(item.size)}`;
+}
+
+export function subtractOrderLines(lines: OrderLineItem[], removed: OrderLineItem[]): OrderLineItem[] {
+  const pending = new Map<string, number>();
+  for (const item of removed) {
+    const key = orderLineKey(item);
+    pending.set(key, (pending.get(key) ?? 0) + item.quantity);
+  }
+  return lines
+    .map((item) => {
+      const key = orderLineKey(item);
+      const take = Math.min(item.quantity, pending.get(key) ?? 0);
+      pending.set(key, (pending.get(key) ?? 0) - take);
+      return { ...item, quantity: item.quantity - take };
+    })
+    .filter((item) => item.quantity > 0);
+}
+
+export function addOrderLines(lines: OrderLineItem[], added: OrderLineItem[]): OrderLineItem[] {
+  const merged = lines.map((item) => ({ ...item }));
+  for (const item of added) {
+    const existing = merged.find((line) => orderLineKey(line) === orderLineKey(item));
+    if (existing) existing.quantity += item.quantity;
+    else merged.push({ ...item });
+  }
+  return merged;
 }
 
 export async function getCustomers(): Promise<CustomerSummary[]> {

@@ -1,12 +1,14 @@
 import { NextResponse } from "next/server";
 import {
   createCustomerOrder,
+  generateOrderId,
   getSizeInventoryForProduct,
   normalizeSizeLabel,
   PRODUCT_SIZE_OPTIONS,
   reserveStockForOrderItems,
   restoreStockForOrderItems,
   updateOrderStatus,
+  withSharedStockLock,
   type PaymentMethodLabel,
   type ProductSize,
 } from "@/lib/airtable";
@@ -117,7 +119,10 @@ export async function POST(request: Request) {
     const shipping = typeof body.shipping === "number" ? body.shipping : 0;
     const total = typeof body.total === "number" ? body.total : subtotal + shipping;
 
-    await reserveStockForOrderItems(items);
+    const orderId = generateOrderId();
+    await withSharedStockLock(() =>
+      reserveStockForOrderItems(items, { reason: "Online sale", orderReference: orderId })
+    );
 
     const rollbackStock = async () => {
       await restoreStockForOrderItems(
@@ -127,7 +132,9 @@ export async function POST(request: Request) {
           size: item.size,
           quantity: item.quantity,
           price: item.price,
-        }))
+        })),
+        [],
+        { reason: "Adjustment", orderReference: orderId }
       );
     };
 
@@ -158,6 +165,8 @@ export async function POST(request: Request) {
         if (isWhishMockMode()) {
           const externalId = generateMockExternalId();
           createdOrder = await createCustomerOrder({
+            orderId,
+            channel: "Online",
             email,
             phone,
             location,
@@ -195,6 +204,8 @@ export async function POST(request: Request) {
         const externalId = whish.generateExternalId();
 
         createdOrder = await createCustomerOrder({
+          orderId,
+          channel: "Online",
           email,
           phone,
           location,
@@ -256,6 +267,8 @@ export async function POST(request: Request) {
 
     try {
       const order = await createCustomerOrder({
+        orderId,
+        channel: "Online",
         email,
         phone,
         location,

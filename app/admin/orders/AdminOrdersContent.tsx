@@ -6,7 +6,7 @@ import { useSearchParams } from 'next/navigation'
 import { AdminCard, AdminPageHeader, StatusBadge } from '../components/AdminUI'
 import type { CustomerOrder } from '@/lib/airtable'
 
-const statuses = ['', 'Pending', 'Awaiting Payment', 'Confirmed', 'Shipped', 'Cancelled']
+const statuses = ['', 'Pending', 'Awaiting Payment', 'Confirmed', 'Shipped', 'Delivered', 'Completed', 'Cancelled']
 
 export default function AdminOrdersContent() {
   const searchParams = useSearchParams()
@@ -94,7 +94,10 @@ export default function AdminOrdersContent() {
                       <div className="text-sm text-neutral-500">{order.phone}</div>
                     </td>
                     <td className="px-6 py-4">${order.total.toFixed(2)}</td>
-                    <td className="px-6 py-4">{order.paymentMethod}</td>
+                    <td className="px-6 py-4">
+                      <div>{order.paymentMethod}</div>
+                      <div className="text-sm text-neutral-500">{order.channel}</div>
+                    </td>
                     <td className="px-6 py-4">
                       <StatusBadge status={order.status} />
                     </td>

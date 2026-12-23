@@ -7,6 +7,8 @@ const VALID_STATUSES: OrderStatus[] = [
   "Awaiting Payment",
   "Confirmed",
   "Shipped",
+  "Delivered",
+  "Completed",
   "Cancelled",
 ];
 

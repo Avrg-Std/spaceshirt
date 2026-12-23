@@ -10,6 +10,8 @@ const statuses: OrderStatus[] = [
   'Awaiting Payment',
   'Confirmed',
   'Shipped',
+  'Delivered',
+  'Completed',
   'Cancelled',
 ]
 
@@ -120,10 +122,14 @@ export default function AdminOrderDetailPage() {
         <AdminCard className="p-6">
           <h2 className="font-bebas text-2xl mb-4">CUSTOMER</h2>
           <dl className="space-y-3 text-sm">
+            {order.customerName ? <div><dt className="text-neutral-500">Name</dt><dd>{order.customerName}</dd></div> : null}
             <div><dt className="text-neutral-500">Email</dt><dd>{order.email}</dd></div>
             <div><dt className="text-neutral-500">Phone</dt><dd>{order.phone}</dd></div>
             <div><dt className="text-neutral-500">Location</dt><dd>{order.location}</dd></div>
             <div><dt className="text-neutral-500">Payment</dt><dd>{order.paymentMethod}</dd></div>
+            <div><dt className="text-neutral-500">Channel</dt><dd>{order.channel}{order.outlet ? ` · ${order.outlet}` : ""}</dd></div>
+            {order.exchangeOf ? <div><dt className="text-neutral-500">Exchange of</dt><dd>{order.exchangeOf}</dd></div> : null}
+            {order.notes ? <div><dt className="text-neutral-500">Notes</dt><dd>{order.notes}</dd></div> : null}
           </dl>
         </AdminCard>
 
@@ -131,6 +137,12 @@ export default function AdminOrderDetailPage() {
           <h2 className="font-bebas text-2xl mb-4">TOTALS</h2>
           <dl className="space-y-3 text-sm">
             <div className="flex justify-between"><dt className="text-neutral-500">Subtotal</dt><dd>${order.subtotal.toFixed(2)}</dd></div>
+            {order.discount ? (
+              <div className="flex justify-between">
+                <dt className="text-neutral-500">Discount{order.promoCode ? ` · ${order.promoCode}` : ""}</dt>
+                <dd>-${order.discount.toFixed(2)}</dd>
+              </div>
+            ) : null}
             <div className="flex justify-between"><dt className="text-neutral-500">Shipping</dt><dd>${order.shipping.toFixed(2)}</dd></div>
             <div className="flex justify-between font-semibold text-lg"><dt>Total</dt><dd>${order.total.toFixed(2)}</dd></div>
           </dl>

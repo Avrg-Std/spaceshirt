@@ -8,6 +8,8 @@ const navItems = [
   { href: '/admin/products', label: 'Products' },
   { href: '/admin/product-types', label: 'Product Types' },
   { href: '/admin/orders', label: 'Orders' },
+  { href: '/admin/pos-attendants', label: 'POS Attendants' },
+  { href: '/admin/pos-promos', label: 'POS Promo Codes' },
   { href: '/admin/customers', label: 'Customers' },
   { href: '/admin/homepage', label: 'Homepage' },
   { href: '/admin/notifications', label: 'Notifications' },
